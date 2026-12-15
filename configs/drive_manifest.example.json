@@ -1,0 +1,25 @@
+{
+  "drive_root_name": "Colab_ComfyUI",
+  "drive_root_id": "REPLACE_WITH_YOUR_DRIVE_ROOT_FOLDER_ID",
+  "drive_root_url": "https://drive.google.com/drive/folders/REPLACE_WITH_YOUR_DRIVE_ROOT_FOLDER_ID",
+  "updated_at": "2026-01-01T00:00:00+08:00",
+  "folders": {
+    "_root": "REPLACE_WITH_YOUR_DRIVE_ROOT_FOLDER_ID",
+    "framework": "REPLACE_WITH_FOLDER_ID",
+    "notebooks": "REPLACE_WITH_FOLDER_ID",
+    "runtime": "REPLACE_WITH_FOLDER_ID"
+  },
+  "notebooks": {
+    "colab_comfyui.ipynb": {
+      "id": "REPLACE_WITH_COLAB_NOTEBOOK_FILE_ID",
+      "colab_url": "https://colab.research.google.com/drive/REPLACE_WITH_COLAB_NOTEBOOK_FILE_ID",
+      "drive_url": "https://drive.google.com/file/d/REPLACE_WITH_COLAB_NOTEBOOK_FILE_ID/view"
+    },
+    "download_models.ipynb": {
+      "id": "REPLACE_WITH_DOWNLOAD_NOTEBOOK_FILE_ID",
+      "colab_url": "https://colab.research.google.com/drive/REPLACE_WITH_DOWNLOAD_NOTEBOOK_FILE_ID",
+      "drive_url": "https://drive.google.com/file/d/REPLACE_WITH_DOWNLOAD_NOTEBOOK_FILE_ID/view"
+    }
+  },
+  "files": {}
+}

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-comfyui"
+version = "0.1.0"
+description = "One-click Google Colab ComfyUI launcher with persistent Google Drive storage and remote browser tunneling"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "aiohttp>=3.10"]
+
+[project.scripts]
+colab-comfyui = "colab_comfyui.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

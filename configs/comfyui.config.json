@@ -1,0 +1,47 @@
+{
+  "drive_root_name": "Colab_ComfyUI",
+  "drive_mount_point": "/content/drive",
+  "local_runtime_root": "/content/comfyui_runtime",
+  "comfyui": {
+    "repo_url": "https://github.com/comfyanonymous/ComfyUI.git",
+    "branch": "master",
+    "host": "127.0.0.1",
+    "port": 8188,
+    "vram_mode": "auto",
+    "preview_method": "auto",
+    "extra_args": [],
+    "update_on_start": false,
+    "install_manager": true,
+    "manager_repo_url": "https://github.com/Comfy-Org/ComfyUI-Manager.git"
+  },
+  "storage": {
+    "model_link_mode": "symlink",
+    "custom_nodes_mode": "symlink",
+    "min_free_ssd_gb": 10.0,
+    "stage_models": [],
+    "extra_drive_model_roots": []
+  },
+  "environment": {
+    "mode": "colab_overlay",
+    "restore_snapshot": true,
+    "save_snapshot": true,
+    "use_drive_wheel_cache": true,
+    "install_custom_node_reqs": true,
+    "extra_pip_packages": []
+  },
+  "tunnel": {
+    "provider": "cloudflared",
+    "cloudflared_protocol": "auto",
+    "cloudflared_token": "",
+    "cloudflared_domain": "",
+    "ngrok_authtoken": "",
+    "ngrok_domain": "",
+    "auth_username": "comfy",
+    "auth_password": "",
+    "auth_proxy_port": 8189,
+    "startup_timeout_sec": 60,
+    "heartbeat_interval_sec": 90,
+    "auto_restart_tunnel": true
+  },
+  "preinstall_custom_nodes": []
+}

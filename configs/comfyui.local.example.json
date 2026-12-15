@@ -1,0 +1,21 @@
+{
+  "comfyui": {
+    "vram_mode": "auto",
+    "extra_args": ["--enable-cors-header"]
+  },
+  "storage": {
+    "stage_models": [],
+    "extra_drive_model_roots": []
+  },
+  "tunnel": {
+    "provider": "cloudflared",
+    "cloudflared_token": "",
+    "cloudflared_domain": "",
+    "ngrok_authtoken": "",
+    "ngrok_domain": "",
+    "auth_password": ""
+  },
+  "preinstall_custom_nodes": [
+    "https://github.com/Comfy-Org/ComfyUI-Manager.git"
+  ]
+}
