@@ -12,7 +12,8 @@
     "extra_args": [],
     "update_on_start": false,
     "install_manager": true,
-    "manager_repo_url": "https://github.com/Comfy-Org/ComfyUI-Manager.git"
+    "manager_repo_url": "https://github.com/Comfy-Org/ComfyUI-Manager.git",
+    "enable_workflow_assistant": true
   },
   "storage": {
     "model_link_mode": "symlink",
@@ -25,6 +26,9 @@
     "mode": "colab_overlay",
     "restore_snapshot": true,
     "save_snapshot": true,
+    "auto_save_on_change": true,
+    "auto_save_on_exit": true,
+    "auto_save_debounce_sec": 45,
     "use_drive_wheel_cache": true,
     "install_custom_node_reqs": true,
     "extra_pip_packages": []

@@ -78,6 +78,21 @@ def create_bridge(host: str, username: str, password: str, port: int = PORT) -> 
         def log_message(self, *args):
             pass  # Never log URLs, filenames, prompt data or credentials.
 
+        def reject_post(self, status):
+            # Windows may reset a connection closed with unread request bytes.
+            # Drain only small, bounded bodies. Never forward rejected requests.
+            length = self.headers.get("Content-Length", "")
+            if ("Transfer-Encoding" not in self.headers and re.fullmatch(r"[0-9]{1,5}", length)
+                    and 0 < int(length) <= 65536):
+                self.connection.settimeout(0.5)
+                try:
+                    self.rfile.read(int(length))
+                except OSError:
+                    pass
+                finally:
+                    self.connection.settimeout(self.timeout)
+            self.send_error(status)
+
         def forward_api(self):
             # Only local, non-browser API clients. Do not pass client headers upstream.
             if (self.headers.get_all("Host") != [f"{HOST}:{self.server.server_port}"]
@@ -89,9 +104,9 @@ def create_bridge(host: str, username: str, password: str, port: int = PORT) -> 
             body = None
             if self.command == "POST":
                 if self.path != "/prompt":
-                    return self.send_error(404)
+                    return self.reject_post(404)
                 if self.headers.get_content_type() != "application/json":
-                    return self.send_error(415)
+                    return self.reject_post(415)
                 length = self.headers.get("Content-Length", "")
                 if ("Transfer-Encoding" in self.headers or not re.fullmatch(r"[0-9]{1,8}", length)
                         or not 0 < int(length) <= MAX_PROMPT):

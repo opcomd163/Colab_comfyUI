@@ -98,7 +98,7 @@ class TestStorageAndStartup(unittest.TestCase):
         with (
             patch.object(env, "compute_env_abi_tag", return_value="tag"),
             patch.object(env, "ensure_system_tools", return_value={}) as tools,
-            patch.object(env, "save_venv_snapshot") as save,
+            patch.object(env, "save_venv_snapshot", wraps=env.save_venv_snapshot) as save,
             patch.object(
                 env, "_pip_install", side_effect=[subprocess.CalledProcessError(1, "pip"), None, None]
             ) as pip,
@@ -168,7 +168,7 @@ class TestStorageAndStartup(unittest.TestCase):
 
     def test_notebook_download_to_drive_only(self):
         nb = json.loads((PROJECT / "notebooks/download_models.ipynb").read_text(encoding="utf-8"))
-        setup, hf, direct = ("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+        setup, hf, direct, *_ = ("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
         (self.base / "MyDrive").mkdir()
         context = {}
         setup = setup.replace('"/content/drive/MyDrive"', repr(str(self.base / "MyDrive")))

@@ -37,6 +37,8 @@ DRIVE_SUBDIRS: tuple[str, ...] = (
     "env/uv_cache",
     "env/venv_snapshots",
     "env/custom_nodes_reqs",
+    "env/workflow_bundles",
+    "env/registry_cache",
     "models",
     *(f"models/{sub}" for sub in MODEL_SUBDIRS),
     "custom_nodes",
@@ -85,6 +87,8 @@ FOLDER_GUIDE_TEXT: dict[str, str] = {
         "- `wheels/`: 缓存的 wheel 安装包与 cloudflared 二进制文件\n"
         "- `uv_cache/`: uv 包管理器下载缓存\n"
         "- `custom_nodes_reqs/`: 自定义节点依赖哈希记录，用于跳过重复安装\n"
+        "- `workflow_bundles/`: 按工作流归档的工作流 JSON、节点/模型清单与 `requirements.lock.txt`\n"
+        "- `registry_cache/`: 缓存的 ComfyUI-Manager 节点与模型索引，用于自动解析下载地址\n"
     ),
 }
 
@@ -103,6 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "update_on_start": False,
         "install_manager": True,
         "manager_repo_url": "https://github.com/Comfy-Org/ComfyUI-Manager.git",
+        "enable_workflow_assistant": True,
     },
     "storage": {
         "model_link_mode": "symlink",
@@ -115,6 +120,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mode": "colab_overlay",
         "restore_snapshot": True,
         "save_snapshot": True,
+        "auto_save_on_change": True,
+        "auto_save_on_exit": True,
+        "auto_save_debounce_sec": 45,
         "use_drive_wheel_cache": True,
         "install_custom_node_reqs": True,
         "extra_pip_packages": [],
@@ -159,6 +167,7 @@ class ComfyUISettings:
     update_on_start: bool = False
     install_manager: bool = True
     manager_repo_url: str = "https://github.com/Comfy-Org/ComfyUI-Manager.git"
+    enable_workflow_assistant: bool = True
 
 
 @dataclass
@@ -175,6 +184,9 @@ class EnvironmentSettings:
     mode: str = "colab_overlay"
     restore_snapshot: bool = True
     save_snapshot: bool = True
+    auto_save_on_change: bool = True
+    auto_save_on_exit: bool = True
+    auto_save_debounce_sec: int = 45
     use_drive_wheel_cache: bool = True
     install_custom_node_reqs: bool = True
     extra_pip_packages: list[str] = field(default_factory=list)

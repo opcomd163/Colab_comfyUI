@@ -14,19 +14,23 @@ from pathlib import Path
 from typing import Any
 
 from .config import FrameworkConfig
-from .drive_layout import LinkReport, bind_comfyui_to_drive, ensure_drive_layout
+from .drive_layout import LinkReport, bind_comfyui_to_drive, ensure_drive_layout, sync_dir_to_local
 from .env_manager import (
     GPUInfo,
+    SnapshotManager,
     choose_vram_args,
     compute_env_abi_tag,
+    compute_venv_packages_fingerprint,
     detect_gpu,
     ensure_comfyui_repo,
     ensure_custom_nodes,
     prepare_environment,
     save_venv_snapshot,
     venv_python_path,
+    write_json_atomic,
 )
 from .tunnel import TunnelManager
+from .workflow_service import install_comfyui_assistant_extension
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,31 @@ def check_comfyui_health(url: str, timeout_sec: float = 3.0) -> dict[str, Any] |
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return None
     return None
+
+
+def check_comfyui_queue_idle(url: str, timeout_sec: float = 2.0) -> bool:
+    """Return True if ComfyUI reports no running queue items (or on best-effort check)."""
+    endpoint = f"{url.rstrip('/')}/queue"
+    req = urllib.request.Request(endpoint, headers={"User-Agent": "colab-comfyui/0.2"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read(256 * 1024).decode("utf-8"))
+                if isinstance(data, dict):
+                    return not bool(data.get("queue_running"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+    return True
+
+
+def _write_sanitized_runtime_config(config: FrameworkConfig, path: Path) -> Path:
+    """Write active non-secret config so the ComfyUI assistant extension reads exact runtime paths."""
+    data = config.to_dict()
+    tunnel = dict(data.get("tunnel") or {})
+    for secret_key in ("auth_password", "cloudflared_token", "ngrok_authtoken"):
+        tunnel[secret_key] = ""
+    data["tunnel"] = tunnel
+    return write_json_atomic(path, data)
 
 
 def wait_for_comfyui(
@@ -195,15 +224,19 @@ class ComfyUIRunner:
         ensure_comfyui_repo(self.config)
         self.link_report = bind_comfyui_to_drive(self.config)
         ensure_custom_nodes(self.config)
+        install_comfyui_assistant_extension(self.config)
         self.venv_py, _ = prepare_environment(self.config)
 
         logger.info("准备阶段完成，总耗时 %.1fs", time.monotonic() - t0)
         return self.venv_py, self.link_report
 
-    def save_environment_snapshot(self) -> Path:
-        abi_tag = compute_env_abi_tag(self.config.environment.mode)
-        snapshot_dir = self.config.drive_root / "env" / "venv_snapshots"
-        return save_venv_snapshot(self.config.venv_dir, snapshot_dir, abi_tag)
+    def save_environment_snapshot(self, *, force: bool = True, reason: str = "manual") -> Path:
+        mgr = SnapshotManager(self.config)
+        mgr.save_if_changed(force=force, reason=reason)
+        archive = mgr.snapshot_dir / (mgr.get_status().get("snapshot_file") or f"{mgr.abi_tag}.tar.zst")
+        if archive.is_file():
+            return archive
+        return save_venv_snapshot(self.config.venv_dir, mgr.snapshot_dir, mgr.abi_tag)
 
     def serve(self, *, skip_prepare: bool = False) -> None:
         """Prepare (unless skipped), launch ComfyUI, optional auth proxy, and remote tunnel."""
@@ -222,25 +255,51 @@ class ComfyUIRunner:
         tunnel_log_path = logs_dir / f"tunnel_{self.config.tunnel.provider}.log"
         proxy_log_path = logs_dir / "auth_proxy.log"
 
+        install_comfyui_assistant_extension(self.config)
+
+        src_root = str(Path(__file__).resolve().parent.parent)
+        runtime_cfg_path = self.config.local_runtime_path / ".active_runtime_config.json"
+        restart_flag_path = self.config.local_runtime_path / ".restart_comfyui"
+        restart_flag_path.unlink(missing_ok=True)
+        _write_sanitized_runtime_config(self.config, runtime_cfg_path)
+
+        snapshot_mgr = SnapshotManager(self.config)
         comfy_cmd = build_comfyui_command(self.venv_py, self.config, self.gpu)
         logger.info("启动 ComfyUI: %s", " ".join(comfy_cmd))
 
-        comfy_log_fh = comfy_log_path.open("wb")
         comfy_env = os.environ.copy()
         comfy_env["PYTHONUNBUFFERED"] = "1"
-        for key in ("COMFY_AUTH_PASSWORD", "CLOUDFLARED_TOKEN", "NGROK_AUTHTOKEN"):
+        comfy_env["PYTHONPATH"] = (
+            src_root + os.pathsep + comfy_env["PYTHONPATH"] if comfy_env.get("PYTHONPATH") else src_root
+        )
+        comfy_env["COLAB_COMFYUI_SRC"] = src_root
+        comfy_env["COLAB_COMFYUI_RUNTIME_CONFIG"] = str(runtime_cfg_path)
+        comfy_env["COLAB_COMFYUI_RESTART_FLAG"] = str(restart_flag_path)
+        for key in (
+            "COMFY_AUTH_PASSWORD",
+            "CLOUDFLARED_TOKEN",
+            "NGROK_AUTHTOKEN",
+            "HF_TOKEN",
+            "CIVITAI_API_KEY",
+        ):
             comfy_env.pop(key, None)
-        try:
-            comfy_proc = subprocess.Popen(
-                comfy_cmd,
-                cwd=str(self.config.comfyui_dir),
-                stdout=comfy_log_fh,
-                stderr=subprocess.STDOUT,
-                env=comfy_env,
-            )
-        except BaseException:
-            comfy_log_fh.close()
-            raise
+
+        def _spawn_comfyui(append_log: bool = False) -> tuple[subprocess.Popen[bytes], Any]:
+            fh = comfy_log_path.open("ab" if append_log else "wb")
+            try:
+                proc = subprocess.Popen(
+                    comfy_cmd,
+                    cwd=str(self.config.comfyui_dir),
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    env=comfy_env,
+                )
+            except BaseException:
+                fh.close()
+                raise
+            return proc, fh
+
+        comfy_proc, comfy_log_fh = _spawn_comfyui(append_log=False)
 
         auth_proc: subprocess.Popen[bytes] | None = None
         auth_log_fh = None
@@ -358,8 +417,44 @@ class ComfyUIRunner:
 
             last_heartbeat = time.monotonic()
             heartbeat_interval = max(30, int(self.config.tunnel.heartbeat_interval_sec))
+            last_env_check = time.monotonic()
+            observed_pkg_fp = compute_venv_packages_fingerprint(self.config.venv_dir)
+            pkg_changed_since: float | None = None
+            debounce_sec = max(10, int(self.config.environment.auto_save_debounce_sec))
+            probe_host = "127.0.0.1" if self.config.comfyui.host in ("0.0.0.0", "", "::") else self.config.comfyui.host
+            local_comfy_url = f"http://{probe_host}:{self.config.comfyui.port}"
 
             while not stop_requested:
+                # Handle graceful ComfyUI restart requested by the Workflow Sync GUI (keeps tunnel alive!)
+                if restart_flag_path.is_file():
+                    restart_flag_path.unlink(missing_ok=True)
+                    logger.info("收到工作流助手重启 ComfyUI 请求（隧道地址将保持不变）...")
+                    if comfy_proc.poll() is None:
+                        try:
+                            comfy_proc.terminate()
+                            comfy_proc.wait(timeout=12)
+                        except (OSError, subprocess.TimeoutExpired):
+                            comfy_proc.kill()
+                            comfy_proc.wait(timeout=5)
+                    try:
+                        comfy_log_fh.close()
+                    except OSError:
+                        pass
+                    if self.config.storage.custom_nodes_mode == "local_sync":
+                        sync_dir_to_local(self.config.drive_root / "custom_nodes", self.config.comfyui_dir / "custom_nodes")
+                    install_comfyui_assistant_extension(self.config)
+                    comfy_proc, comfy_log_fh = _spawn_comfyui(append_log=True)
+                    wait_for_comfyui(
+                        self.config.comfyui.host,
+                        self.config.comfyui.port,
+                        proc=comfy_proc,
+                        timeout_sec=240,
+                        log_path=comfy_log_path,
+                        cancelled=lambda: stop_requested,
+                    )
+                    logger.info("ComfyUI 重启完成，访问地址仍为: %s", public_url)
+                    continue
+
                 if comfy_proc.poll() is not None:
                     tail = comfy_log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
                     raise RuntimeError(f"ComfyUI 意外退出 (code={comfy_proc.returncode}):\n{tail}")
@@ -404,6 +499,28 @@ class ComfyUIRunner:
                     )
                     last_heartbeat = time.monotonic()
 
+                if (
+                    self.config.environment.save_snapshot
+                    and self.config.environment.auto_save_on_change
+                    and time.monotonic() - last_env_check >= 10.0
+                ):
+                    now_m = time.monotonic()
+                    last_env_check = now_m
+                    current_pkg_fp = compute_venv_packages_fingerprint(self.config.venv_dir)
+                    if current_pkg_fp != observed_pkg_fp:
+                        observed_pkg_fp = current_pkg_fp
+                        pkg_changed_since = now_m
+                    if pkg_changed_since is not None and not snapshot_mgr.is_saving_async():
+                        dirty, _ = snapshot_mgr.is_dirty()
+                        if not dirty:
+                            pkg_changed_since = None
+                        elif (now_m - pkg_changed_since) >= debounce_sec and (
+                            check_comfyui_queue_idle(local_comfy_url) or (now_m - pkg_changed_since) >= 300
+                        ):
+                            logger.info("检测到虚拟环境包发生变更且已稳定，触发后台自动保存云盘快照...")
+                            snapshot_mgr.save_if_changed_async(force=False, reason="runtime_change")
+                            pkg_changed_since = None
+
                 time.sleep(2.0)
 
         except KeyboardInterrupt:
@@ -442,8 +559,28 @@ class ComfyUIRunner:
                         fh.close()
                     except OSError:
                         pass
+
+            # Restore default signal handlers so a second Stop click can abort a slow Drive snapshot.
             try:
                 signal.signal(signal.SIGINT, prev_sigint)
                 signal.signal(signal.SIGTERM, prev_sigterm)
             except ValueError:
                 pass
+
+            # Wait for any in-flight snapshot save and persist dirty changes on graceful exit.
+            try:
+                snapshot_mgr.wait_for_pending(timeout=300)
+                if (
+                    self.config.environment.save_snapshot
+                    and self.config.environment.auto_save_on_exit
+                    and venv_python_path(self.config.venv_dir).is_file()
+                ):
+                    dirty, reason = snapshot_mgr.is_dirty()
+                    if dirty:
+                        logger.info("退出前检测到未保存的环境变更 (%s)，正在补存云盘快照（请勿立即断开运行时）...", reason)
+                        snapshot_mgr.save_if_changed(force=False, reason="exit")
+            except (KeyboardInterrupt, Exception) as exc:
+                logger.warning("退出前补存环境快照已中止或失败: %s", exc)
+            finally:
+                restart_flag_path.unlink(missing_ok=True)
+                runtime_cfg_path.unlink(missing_ok=True)

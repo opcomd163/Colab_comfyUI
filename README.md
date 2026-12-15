@@ -35,20 +35,27 @@ flowchart LR
 1. **双侧一键启动**：
    - **Colab 侧**：打开 `MyDrive/Colab_ComfyUI/notebooks/colab_comfyui.ipynb`，选择 GPU 后运行第 1 格（`Ctrl + F9`），自动完成挂盘 → 验卡 → 目录绑定 → 环境快照恢复 → 启动 ComfyUI → 健康检查 → 建立隧道 → 写入 `runtime/session.json` 并展示直达卡片。
    - **Windows 本机侧**：双击 `一键启动_ComfyUI.bat`，在线时直接打开本机浏览器，离线时自动打开 Colab Notebook 并支持监听或粘贴新隧道链接。
-2. **增量虚拟环境快照与安全校验**：
+2. **增量虚拟环境快照与自动保存机制**：
    - 默认 `colab_overlay`（`--system-site-packages`）模式，按 `Python 次版本 + PyTorch 版本 + 架构` 生成 ABI 标签并打包 `.tar.zst` 快照至 `env/venv_snapshots/`。
-   - `uv` 解包缓存留在 Colab 本地 SSD，避免 Google Drive FUSE 锁争用；支持依赖指纹去重（热重启跳过 `pip install`）、损坏/越界快照隔离回退，以及节点安装失败不污染云盘快照。
-3. **Google Drive 全资产持久化**：
-   - 自动初始化 37 个目录（含 16 类标准模型子目录、`custom_nodes/`、`user/default/workflows/`、`input/`、`output/` 等）。
+   - **按来源逐项哈希增量安装**：新增自定义节点时只安装新节点/发生变化的 `requirements.txt`，跳过 ComfyUI 核心与已有节点的依赖，**绝不重装已有环境**；`uv` 解包缓存留在 Colab 本地 SSD，避免 Drive FUSE 锁争用；损坏/越界快照自动隔离回退，安装失败不污染云盘快照。
+   - **变更自动保存与工作流归档**：通过工作流同步面板安装新依赖后会后台自动更新共享快照；若在 `ComfyUI-Manager` 中安装了新包，守护循环会在变更静默后（以及停止运行时退出前）自动补存快照（无变化直接跳过）。每个工作流还会把自身 JSON、`env_lock.json` 与 `requirements.lock.txt` 归档在 `env/workflow_bundles/<工作流>/`。
+3. **工作流依赖自动扫描与图形化按需下载**：
+   - 内嵌于 ComfyUI 网页顶栏（**「工作流同步」**按钮，直接访问 `/colab_comfyui/ui`）并与 `download_models.ipynb` 第 3 格（**免费 CPU 预下载模式**）共用同一套图形界面。
+   - 支持直接读取当前 ComfyUI 画布、云盘 `user/default/workflows/` 中新增/修改的工作流，以及拖入 `.json` 或带 ComfyUI 元数据的原图 `.png/.webp`。
+   - 自动匹配工作流内嵌元数据与 `ComfyUI-Manager` 索引，**跳过已安装节点与云盘已有模型**（含 `diffusion_models ↔ unet`、`text_encoders ↔ clip` 双向映射），所有可下载节点与模型均提供**复选框自由勾选**；无自动链接的项支持手动填写直链或 `hf:作者/仓库/文件`。
+   - 面板按模型类别和完整相对路径匹配。若提示「同名文件待核对」，请核对目标子目录。仅保存清单时也会保存手填链接和分类。工作流按相对路径分开归档，旧包仅在路径匹配时复用。建议使用稳定的模型链接，密钥使用专用输入框。新写入的工作流链接会移除常见令牌和签名参数，原有文件不会批量改写。
+   - 面板使用 urllib 下载时会核对响应长度和续传范围。缺少可用的版本标识时将从头下载。失败或取消的文件留在 `.downloads/`。如果之前就有损坏的正式模型，先将其移出 `models/` 再重新扫描。重跑 CPU 面板前请等待正在执行的任务完成或先取消。
+4. **Google Drive 全资产持久化**：
+   - 自动初始化 39 个目录（含 16 类标准模型子目录、`custom_nodes/`、`user/default/workflows/`、`env/workflow_bundles/`、`env/registry_cache/`、`input/`、`output/` 等）。
    - `models/*` 默认采用软链接 + `extra_model_paths.yaml` 双向映射（`diffusion_models ↔ unet`、`text_encoders ↔ clip`），避免重复扫描 Drive FUSE；迁移时同名冲突文件自动保留到 `.migration-*`。
    - 支持可选 `STAGE_MODELS` 将热模型预拷贝到 Colab 本地 SSD，并内置剩余空间保护（默认保留 10 GB）与路径穿越拦截。
-4. **隧道高可用与零侵入 Basic Auth 保护**：
+5. **隧道高可用与零侵入 Basic Auth 保护**：
    - 默认 `cloudflared`（支持 `auto → http2` 降级、Named Tunnel 自有域名、自动重连守护），可选 `ngrok`。
    - 设置 `COMFY_AUTH_PASSWORD`（推荐存于 Colab Secrets）后启用内置异步 HTTP + WebSocket Basic Auth 反向代理（流式转发自动剔除 `Content-Length`，敏感环境变量不透传给 ComfyUI 子进程）。
    - 配套纯标准库本机桥接 `Studio_Bridge.bat` / `scripts/studio_bridge.py`：先校验 `401 Basic` 再用 `getpass`（强制 TTY、不回显）输入密码，仅白名单转发必要 API 路由，防浏览器 CSRF/重定向，并自动通过 Windows 系统代理（HTTP `CONNECT`）建立端到端 TLS 隧道。
-5. **可选集成 Antigravity 原生出图面板（`AI Image Studio`）**：
+6. **可选集成 Antigravity 原生出图面板（`AI Image Studio`）**：
    - 在 `integrations/ai-image-studio/` 中集成了 [burnerous/ai-image-studio](https://github.com/burnerous/ai-image-studio)（MIT License），并与本底座无缝对接（构建时注入个人 Colab 链接、强化 `/system_stats` JSON 探活、对齐单格启动清单）。
-6. **核心零第三方依赖**：本机桥接、CLI、配置加载与同步脚本全部基于 Python 3.10+ 标准库编写，开箱即用。
+7. **核心零第三方依赖**：本机桥接、CLI、工作流扫描/下载服务、独立面板与同步脚本全部基于 Python 3.10+ 标准库编写，开箱即用。
 
 ---
 
@@ -79,12 +86,16 @@ Colab_comfyUI/
 ├── src/colab_comfyui/                     # 核心 Python 框架
 │   ├── config.py                          # 配置加载、覆盖合并与云盘目录清单定义
 │   ├── drive_layout.py                    # 云盘初始化、安全软链接、extra_model_paths.yaml 与 SSD 预热
-│   ├── env_manager.py                     # GPU 检测、显存参数选择、venv 快照保存/恢复与依赖指纹
+│   ├── env_manager.py                     # GPU 检测、显存参数选择、按项增量安装与 venv 快照自动保存
+│   ├── workflow_sync.py                   # 工作流解析 (.json/.png/.webp)、节点/模型扫描与清单包归档
+│   ├── workflow_service.py                # 后台下载/安装任务、URL 安全校验与 ComfyUI 扩展安装器
+│   ├── workflow_server.py                 # 共享 HTTP 路由分发、CSRF 校验与免费 CPU 独立面板服务
+│   ├── workflow_ui_page.py                # 共用深色 Web 图形界面与 ComfyUI 前端嵌入脚本
 │   ├── tunnel.py                          # cloudflared / ngrok 隧道管理与断线重连
 │   ├── auth_proxy.py                      # 可选 HTTP + WebSocket Basic Auth 反向代理
-│   ├── runner.py                          # 主编排器（健康检查、session.json 与心跳守护）
+│   ├── runner.py                          # 主编排器（健康检查、保隧道重启、变更/退出自动保存快照）
 │   ├── local_bridge.py                    # 本机会话发现、远端探活与 Google Drive 同步
-│   └── cli.py                             # 统一 CLI (init-drive / prepare / serve / save-env / status / open / sync)
+│   └── cli.py                             # 统一 CLI (init-drive / prepare / serve / save-env / workflow-ui / scan-workflow / status / open / sync)
 ├── tests/                                 # Python 自动化单元测试与回归测试
 └── integrations/
     └── ai-image-studio/                   # 集成自 burnerous/ai-image-studio (MIT) 的 Antigravity 插件源码
@@ -100,7 +111,9 @@ MyDrive/Colab_ComfyUI/
 │   ├── venv_snapshots/                    # 按 ABI 打包的虚拟环境快照 (.tar.zst / .tar.gz)
 │   ├── wheels/                            # pip wheel 与 cloudflared 二进制缓存
 │   ├── uv_cache/                          # 预留缓存目录（运行时 uv 缓存默认走本地 SSD）
-│   └── custom_nodes_reqs/                 # 节点依赖指纹状态记录
+│   ├── custom_nodes_reqs/                 # 节点依赖逐项哈希与快照同步状态记录
+│   ├── workflow_bundles/                  # 按工作流归档的 workflow.json + env_lock.json + requirements.lock.txt
+│   └── registry_cache/                    # 缓存的 ComfyUI-Manager 节点与模型索引
 ├── models/                                # 16 类标准模型目录（附 README.txt 存放指引）
 │   ├── checkpoints/                       # SD1.5 / SDXL / Pony / Illustrious 等大模型
 │   ├── diffusion_models/                  # Flux / Wan / SD3.5 / Hunyuan / Qwen-Image 等主干
@@ -194,7 +207,8 @@ Set-Location D:\Colab-comfyUI
 
 ### 第 3 步：准备模型（无需 GPU）
 
-- **推荐（云端高速下载）**：在 Colab 打开 `MyDrive/Colab_ComfyUI/notebooks/download_models.ipynb`，选择**免费 CPU 运行时**，填入 Hugging Face 仓库或 Civitai/直链直接下载到 `models/<分类>/`。
+- **推荐（图形界面批量预下载）**：在 Colab 打开 `MyDrive/Colab_ComfyUI/notebooks/download_models.ipynb`，选择**免费 CPU 运行时**，运行第 1 格和第 3 格打开**工作流依赖同步图形面板**；拖入 `.json` 或带元数据的 `.png/.webp`（或选择云盘已有工作流），自由勾选缺失节点与模型高速下载到 Drive（CPU 模式不会安装或污染 GPU 虚拟环境快照，下次启动 GPU 时自动增量补装新节点依赖）。
+- **单文件下载**：也可运行 `download_models.ipynb` 的第 2A / 2B 格，填入 Hugging Face 仓库或 Civitai/直链直接下载到 `models/<分类>/`。
 - **或手动拖放**：将本机 `.safetensors` 拖入 Google Drive `MyDrive/Colab_ComfyUI/models/` 对应子目录（`checkpoints/`、`loras/`、`diffusion_models/`、`vae/`、`text_encoders/` 等）。
 
 ### 第 4 步：一键启动云端 ComfyUI
@@ -211,6 +225,7 @@ Set-Location D:\Colab-comfyUI
   - 支持直接拖曳 `.json` 工作流（按 `Ctrl+S` 存入云盘 `user/default/workflows/`）与参考图/短视频（存入 `input/`；Cloudflare 免费隧道单次上传上限约 **100 MB**，超大素材请直接拖进 Google Drive `input/`）。
   - 模型权重不支持拖进画布；传完新模型到云盘后在网页按 **`R`** 键即可刷新识别。
   - 使用 **`SaveImage`** 节点生成的图片自动保存在云盘 `MyDrive/Colab_ComfyUI/output/`（`PreviewImage` 仅预览不落盘）。
+  - **按工作流一键补齐依赖**：加载或拖入新工作流后，若缺少节点或模型，右上角 **「工作流同步」** 按钮会出现数字提示；点击打开图形面板即可勾选需要下载的节点与模型、可选增量安装依赖、将工作流与环境清单一起保存到 `env/workflow_bundles/`，并在安装新节点后一键**保留原隧道地址重启 ComfyUI**。
 - **Antigravity 插件面板（`AI Image Studio`）**：见下方「Antigravity 插件整合」章节。
 
 ### 第 6 步：用完关机（释放 GPU 计算单元）
