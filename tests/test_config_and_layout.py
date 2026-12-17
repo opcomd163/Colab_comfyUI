@@ -9,11 +9,14 @@ from unittest import mock
 
 from colab_comfyui.config import DRIVE_SUBDIRS, MODEL_SUBDIRS, load_config
 from colab_comfyui.drive_layout import (
+    LinkReport,
     bind_comfyui_to_drive,
+    collect_bundle_model_urls,
     ensure_drive_layout,
     render_extra_model_paths_yaml,
     stage_hot_models_to_ssd,
 )
+from colab_comfyui.runner import ComfyUIRunner
 
 
 class TestConfigAndDriveLayout(unittest.TestCase):
@@ -103,6 +106,159 @@ class TestConfigAndDriveLayout(unittest.TestCase):
             self.assertEqual(staged2, [])
             self.assertEqual(len(skipped2), 1)
             self.assertIn("剩余空间不足", skipped2[0])
+
+    def test_stage_hot_models_parallel_and_cumulative_space_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive_models = root / "drive_models"
+            staged_dir = root / "staged"
+            (drive_models / "loras").mkdir(parents=True)
+            names = ["a.safetensors", "b.safetensors", "c.safetensors"]
+            for idx, name in enumerate(names):
+                (drive_models / "loras" / name).write_bytes(bytes([idx + 1]) * 1024)
+
+            staged, skipped = stage_hot_models_to_ssd(
+                drive_models,
+                staged_dir,
+                [f"loras/{n}" for n in names],
+                min_free_ssd_gb=0.0,
+                max_workers=3,
+            )
+            self.assertEqual([p.name for p in staged], names)
+            self.assertEqual(skipped, [])
+            self.assertEqual(list((staged_dir / "loras").glob("*.part")), [])
+
+            # Cumulative budget only allows 2 of 3 files (2500 bytes free, 0 reserve)
+            staged_dir2 = root / "staged2"
+            with mock.patch("colab_comfyui.drive_layout.shutil.disk_usage", return_value=mock.Mock(free=2500)):
+                staged2, skipped2 = stage_hot_models_to_ssd(
+                    drive_models,
+                    staged_dir2,
+                    [f"loras/{n}" for n in names],
+                    min_free_ssd_gb=0.0,
+                    max_workers=3,
+                )
+            self.assertEqual(len(staged2), 2)
+            self.assertEqual(len(skipped2), 1)
+            self.assertIn("c.safetensors", skipped2[0])
+
+    def test_bundle_url_collection_direct_hydration_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive_root = root / "Colab_ComfyUI"
+            b1 = drive_root / "env" / "workflow_bundles" / "old-bundle"
+            b2 = drive_root / "env" / "workflow_bundles" / "new-bundle"
+            b1.mkdir(parents=True)
+            b2.mkdir(parents=True)
+            (b1 / "env_lock.json").write_text(
+                json.dumps(
+                    {
+                        "saved_at": "2026-12-16T01:00:00+00:00",
+                        "models": [
+                            {"rel_path": "vae/ae.safetensors", "url": "https://example.org/old-ae.safetensors"},
+                            {"rel_path": "loras/insecure.safetensors", "url": "http://example.org/insecure.safetensors"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (b2 / "env_lock.json").write_text(
+                json.dumps(
+                    {
+                        "saved_at": "2026-12-16T02:00:00+00:00",
+                        "models": [
+                            {"rel_path": "vae/ae.safetensors", "url": "https://example.org/new-ae.safetensors"},
+                            {"directory": "diffusion_models", "rel_name": "m.safetensors", "url": "https://example.org/m.safetensors"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            urls = collect_bundle_model_urls(drive_root)
+            self.assertEqual(urls["vae/ae.safetensors"], "https://example.org/new-ae.safetensors")
+            self.assertEqual(urls["diffusion_models/m.safetensors"], "https://example.org/m.safetensors")
+            self.assertNotIn("loras/insecure.safetensors", urls)
+
+            drive_models = drive_root / "models"
+            (drive_models / "vae").mkdir(parents=True)
+            (drive_models / "diffusion_models").mkdir(parents=True)
+            ae_bytes = b"A" * 70000
+            m_bytes = b"M" * 70000
+            (drive_models / "vae" / "ae.safetensors").write_bytes(ae_bytes)
+            (drive_models / "diffusion_models" / "m.safetensors").write_bytes(m_bytes)
+            staged_dir = root / "staged"
+
+            def fake_direct(url: str, tmp_path: Path, expected_size: int, st: os.stat_result) -> bool:
+                if "new-ae" in url:
+                    tmp_path.write_bytes(ae_bytes)
+                    os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    return True
+                return False
+
+            with (
+                mock.patch("colab_comfyui.drive_layout._download_model_fast_to_ssd", side_effect=fake_direct) as direct_mock,
+                mock.patch("colab_comfyui.drive_layout._copy_file_fast", wraps=__import__("colab_comfyui.drive_layout", fromlist=["_copy_file_fast"])._copy_file_fast) as copy_mock,
+            ):
+                staged, skipped = stage_hot_models_to_ssd(
+                    drive_models,
+                    staged_dir,
+                    ["vae/ae.safetensors", "diffusion_models/m.safetensors"],
+                    min_free_ssd_gb=0.0,
+                    fast_source_urls=urls,
+                )
+            self.assertEqual(skipped, [])
+            self.assertEqual([p.name for p in staged], ["ae.safetensors", "m.safetensors"])
+            self.assertEqual(direct_mock.call_count, 2)
+            # Only m.safetensors fell back to DriveFS copy; ae.safetensors came from direct URL.
+            self.assertEqual(copy_mock.call_count, 1)
+            self.assertEqual(copy_mock.call_args.args[0].name, "m.safetensors")
+
+    def test_runner_prepare_parallelizes_staging_with_env_prep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(
+                overrides={
+                    "drive_mount_point": str(root / "drive"),
+                    "drive_root_name": "Colab_ComfyUI",
+                    "local_runtime_root": str(root / "runtime"),
+                    "storage": {"stage_models": ["vae/ae.safetensors"]},
+                }
+            )
+            fake_staged = cfg.staged_models_dir / "vae" / "ae.safetensors"
+            fake_venv_py = cfg.venv_dir / "bin" / "python"
+            order: list[str] = []
+
+            def fake_stage(**kwargs):
+                order.append("stage")
+                return [fake_staged], []
+
+            def fake_bind(c, *, run_stage_models: bool = True):
+                self.assertFalse(run_stage_models)
+                order.append("bind")
+                return LinkReport()
+
+            def fake_prepare_env(c):
+                order.append("env")
+                return fake_venv_py, False
+
+            with (
+                mock.patch("colab_comfyui.runner.ensure_drive_layout"),
+                mock.patch("colab_comfyui.runner.ensure_comfyui_repo"),
+                mock.patch("colab_comfyui.runner.ensure_custom_nodes"),
+                mock.patch("colab_comfyui.runner.install_comfyui_assistant_extension"),
+                mock.patch("colab_comfyui.runner.ensure_system_tools"),
+                mock.patch("colab_comfyui.runner.stage_hot_models_to_ssd", side_effect=fake_stage),
+                mock.patch("colab_comfyui.runner.bind_comfyui_to_drive", side_effect=fake_bind),
+                mock.patch("colab_comfyui.runner.prepare_environment", side_effect=fake_prepare_env),
+                mock.patch("colab_comfyui.runner.attach_staged_models_to_comfyui") as attach_mock,
+            ):
+                runner = ComfyUIRunner(cfg)
+                venv_py, _ = runner.prepare()
+            self.assertEqual(venv_py, fake_venv_py)
+            self.assertIn("stage", order)
+            self.assertIn("env", order)
+            attach_mock.assert_called_once()
+            self.assertEqual(attach_mock.call_args.args[2], [fake_staged])
 
     def test_bind_comfyui_to_drive_records_links_and_yaml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

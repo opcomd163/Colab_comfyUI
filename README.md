@@ -50,7 +50,7 @@ flowchart LR
    - `models/*` 默认采用软链接 + `extra_model_paths.yaml` 双向映射（`diffusion_models ↔ unet`、`text_encoders ↔ clip`），避免重复扫描 Drive FUSE；迁移时同名冲突文件自动保留到 `.migration-*`。
    - 支持可选 `STAGE_MODELS` 将热模型预拷贝到 Colab 本地 SSD，并内置剩余空间保护（默认保留 10 GB）与路径穿越拦截。
 5. **隧道高可用与零侵入 Basic Auth 保护**：
-   - 默认 `cloudflared`（支持 `auto → http2` 降级、Named Tunnel 自有域名、自动重连守护），可选 `ngrok`。
+   - 默认 `cloudflared`（默认 `http2` 协议并等待隧道注册与边缘探测就绪，亦支持 `auto → http2` 降级、Named Tunnel 自有域名、自动重连守护），可选 `ngrok`。
    - 设置 `COMFY_AUTH_PASSWORD`（推荐存于 Colab Secrets）后启用内置异步 HTTP + WebSocket Basic Auth 反向代理（流式转发自动剔除 `Content-Length`，敏感环境变量不透传给 ComfyUI 子进程）。
    - 配套纯标准库本机桥接 `Studio_Bridge.bat` / `scripts/studio_bridge.py`：先校验 `401 Basic` 再用 `getpass`（强制 TTY、不回显）输入密码，仅白名单转发必要 API 路由，防浏览器 CSRF/重定向，并自动通过 Windows 系统代理（HTTP `CONNECT`）建立端到端 TLS 隧道。
 6. **可选集成 Antigravity 原生出图面板（`AI Image Studio`）**：

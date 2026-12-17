@@ -3,16 +3,194 @@ from __future__ import annotations
 import filecmp
 import json
 import logging
-import tempfile
-import uuid
 import os
 import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from .config import DRIVE_SUBDIRS, FOLDER_GUIDE_TEXT, MODEL_SUBDIRS, FrameworkConfig
 
 logger = logging.getLogger(__name__)
+_STAGE_COPY_CHUNK_BYTES = 8 * 1024 * 1024
+_HTML_HEAD_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<body")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _copy_file_fast(src: Path, dst: Path) -> None:
+    """Copy a file sequentially in large chunks to minimize FUSE read overhead, preserving metadata."""
+    with src.open("rb") as src_fh, dst.open("wb") as dst_fh:
+        shutil.copyfileobj(src_fh, dst_fh, length=_STAGE_COPY_CHUNK_BYTES)
+    shutil.copystat(src, dst)
+
+
+def collect_bundle_model_urls(drive_root: Path) -> dict[str, str]:
+    """Collect public HTTPS model URLs recorded in Drive workflow bundles (env/workflow_bundles/*/env_lock.json)."""
+    bundles_dir = drive_root / "env" / "workflow_bundles"
+    if not bundles_dir.is_dir():
+        return {}
+
+    entries: list[tuple[str, dict[str, object]]] = []
+    try:
+        children = sorted(bundles_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+
+    for child in children:
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        lock_file = child / "env_lock.json"
+        if not lock_file.is_file():
+            continue
+        try:
+            data = json.loads(lock_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            entries.append((str(data.get("saved_at") or ""), data))
+
+    entries.sort(key=lambda item: item[0])
+    urls: dict[str, str] = {}
+    for _, data in entries:
+        models = data.get("models")
+        if not isinstance(models, list):
+            continue
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            rel_path = str(item.get("rel_path") or "").strip().replace("\\", "/")
+            if not rel_path:
+                directory = str(item.get("directory") or "").strip().strip("/")
+                rel_name = str(item.get("rel_name") or item.get("name") or "").strip().lstrip("/")
+                if directory and rel_name:
+                    rel_path = f"{directory}/{rel_name}"
+            raw_url = str(item.get("url") or "").strip()
+            if rel_path and raw_url.lower().startswith("https://"):
+                urls[rel_path] = raw_url
+    return urls
+
+
+def _resolve_verified_direct_url(raw_url: str, expected_size: int) -> str | None:
+    """Resolve HTTPS redirects safely and confirm Content-Length matches the Drive model byte-for-byte."""
+    if expected_size <= 65536:
+        return None
+    from .workflow_sync import validate_download_url
+
+    try:
+        current = validate_download_url(raw_url, resolve_dns=True)
+    except ValueError:
+        return None
+    if urlsplit(current).scheme != "https":
+        return None
+
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    headers = {"User-Agent": "colab-comfyui-stage/0.2"}
+    for _ in range(6):
+        req = urllib.request.Request(current, method="HEAD", headers=headers)
+        try:
+            with opener.open(req, timeout=10) as resp:
+                if resp.status != 200:
+                    return None
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    return None
+                cl_raw = resp.headers.get("Content-Length")
+                if not cl_raw or not cl_raw.strip().isdigit():
+                    return None
+                if int(cl_raw.strip()) != expected_size:
+                    return None
+                return current
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            loc = exc.headers.get("Location")
+            exc.close()
+            if code in (301, 302, 303, 307, 308) and loc:
+                try:
+                    nxt = validate_download_url(urljoin(current, loc), resolve_dns=True)
+                except ValueError:
+                    return None
+                if urlsplit(nxt).scheme != "https":
+                    return None
+                current = nxt
+                continue
+            return None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return None
+    return None
+
+
+def _download_model_fast_to_ssd(raw_url: str, tmp: Path, expected_size: int, st: os.stat_result) -> bool:
+    """Best-effort high-speed direct HTTPS download to local SSD via aria2c, verified against Drive size."""
+    aria2 = shutil.which("aria2c")
+    if not aria2:
+        return False
+
+    resolved = _resolve_verified_direct_url(raw_url, expected_size)
+    if not resolved:
+        return False
+
+    cmd = [
+        aria2,
+        "-x",
+        "16",
+        "-s",
+        "16",
+        "-k",
+        "8M",
+        "--file-allocation=none",
+        "--disk-cache=64M",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--console-log-level=error",
+        "--summary-interval=0",
+        "--download-result=hide",
+        "--max-tries=2",
+        "--retry-wait=2",
+        "--connect-timeout=15",
+        "--timeout=30",
+        "-d",
+        str(tmp.parent),
+        "-i",
+        "-",
+    ]
+    job_input = f"{resolved}\n  out={tmp.name}\n"
+    aria2_ctl = tmp.parent / f"{tmp.name}.aria2"
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=job_input,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if proc.returncode != 0 or aria2_ctl.exists() or not tmp.is_file():
+            return False
+        if tmp.stat().st_size != expected_size:
+            return False
+        with tmp.open("rb") as fh:
+            head = fh.read(256).lstrip().lower()
+        if head.startswith(_HTML_HEAD_PREFIXES):
+            return False
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return True
+    except OSError:
+        return False
+    finally:
+        aria2_ctl.unlink(missing_ok=True)
 
 
 @dataclass
@@ -214,6 +392,9 @@ def stage_hot_models_to_ssd(
     staged_models_dir: Path,
     relative_entries: list[str],
     min_free_ssd_gb: float = 10.0,
+    *,
+    max_workers: int = 3,
+    fast_source_urls: dict[str, str] | None = None,
 ) -> tuple[list[Path], list[str]]:
     """Copy selected large models from Google Drive to fast local SSD with free-space guard."""
     staged: list[Path] = []
@@ -229,7 +410,13 @@ def stage_hot_models_to_ssd(
     cache = staged_models_dir.resolve()
     if cache.is_relative_to(source_root) or source_root.is_relative_to(cache):
         raise ValueError("SSD 缓存和云盘模型目录不能重叠")
+
     seen: set[Path] = set()
+    planned_free: int | None = None
+    # Preserve original discovery order when merging cached hits and parallel copy results.
+    ordered_slots: list[Path | None] = []
+    pending: list[tuple[int, Path, Path, Path, os.stat_result]] = []
+
     for rel in relative_entries:
         relative = Path(rel.strip().replace(chr(92), "/"))
         if not relative.parts or relative.anchor or ".." in relative.parts:
@@ -250,7 +437,6 @@ def stage_hot_models_to_ssd(
             ):
                 continue
             seen.add(dst)
-            tmp = None
             try:
                 if not fpath.is_file() or not fpath.resolve().is_relative_to(source_root):
                     continue
@@ -262,16 +448,53 @@ def stage_hot_models_to_ssd(
                     old = dst.stat()
                     if (old.st_size, old.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
                         if st.st_size > 65536 or dst.read_bytes() == fpath.read_bytes():
-                            staged.append(dst)
+                            ordered_slots.append(dst)
                             continue
-                usage = shutil.disk_usage(cache)
-                if usage.free - st.st_size < min_free_bytes:
+                if planned_free is None:
+                    planned_free = shutil.disk_usage(cache).free
+                if planned_free - st.st_size < min_free_bytes:
                     skipped.append(f"{rel_file}: 本地 SSD 剩余空间不足，需保留 {min_free_ssd_gb:.1f} GB")
                     continue
+                planned_free -= st.st_size
+                slot_idx = len(ordered_slots)
+                ordered_slots.append(None)
+                pending.append((slot_idx, rel_file, fpath, dst, st))
+            except OSError as exc:
+                skipped.append(f"{rel_file}: 暂存失败，改用云盘文件 ({exc})")
+
+    if pending:
+        workers = max(1, min(int(max_workers), len(pending)))
+        total_bytes = sum(item[4].st_size for item in pending)
+        t_all = time.monotonic()
+        logger.info(
+            "开始预热 %d 个模型到本地 SSD (共 %.2f GB, 并发=%d)...",
+            len(pending),
+            total_bytes / (1024**3),
+            workers,
+        )
+
+        url_map = {k.strip().replace("\\", "/"): v for k, v in (fast_source_urls or {}).items() if v}
+
+        def _copy_one(item: tuple[int, Path, Path, Path, os.stat_result]) -> tuple[int, Path | None, str | None, int]:
+            slot_idx, rel_file, fpath, dst, st = item
+            tmp: Path | None = None
+            t0 = time.monotonic()
+            rel_key = rel_file.as_posix()
+            direct_url = url_map.get(rel_key)
+            via_label = "DriveFS"
+            try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".part", delete=False) as handle:
                     tmp = Path(handle.name)
-                shutil.copy2(fpath, tmp)
+                used_direct = False
+                if direct_url:
+                    used_direct = _download_model_fast_to_ssd(direct_url, tmp, st.st_size, st)
+                    if used_direct:
+                        via_label = "高速直链"
+                    else:
+                        logger.info("模型 %s 直链校验/拉取未命中，回退 DriveFS 复制...", rel_key)
+                if not used_direct:
+                    _copy_file_fast(fpath, tmp)
                 after = fpath.stat()
                 if (after.st_size, after.st_mtime_ns) != (
                     st.st_size,
@@ -279,17 +502,93 @@ def stage_hot_models_to_ssd(
                 ) or tmp.stat().st_size != st.st_size:
                     raise OSError("复制过程中源文件已变化或副本不完整")
                 tmp.replace(dst)
-                staged.append(dst)
+                elapsed = max(0.05, time.monotonic() - t0)
+                logger.info(
+                    "模型预热完成 [%s]: %s (%.1f MB, %.1fs, %.1f MB/s)",
+                    via_label,
+                    rel_key,
+                    st.st_size / (1024**2),
+                    elapsed,
+                    st.st_size / elapsed / (1024**2),
+                )
+                return slot_idx, dst, None, st.st_size
             except OSError as exc:
-                skipped.append(f"{rel_file}: 暂存失败，改用云盘文件 ({exc})")
+                return slot_idx, None, f"{rel_file}: 暂存失败，改用云盘文件 ({exc})", 0
             finally:
                 if tmp is not None:
                     tmp.unlink(missing_ok=True)
 
+        if workers == 1:
+            results = [_copy_one(item) for item in pending]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_copy_one, pending))
+
+        copied_ok = 0
+        copied_bytes = 0
+        for slot_idx, dst, err, nbytes in results:
+            if dst is not None:
+                ordered_slots[slot_idx] = dst
+                copied_ok += 1
+                copied_bytes += nbytes
+            elif err is not None:
+                skipped.append(err)
+
+        elapsed_all = max(0.05, time.monotonic() - t_all)
+        logger.info(
+            "模型 SSD 预热汇总: %d/%d 成功 (%.2f GB, 总耗时 %.1fs, 均速 %.1f MB/s)",
+            copied_ok,
+            len(pending),
+            copied_bytes / (1024**3),
+            elapsed_all,
+            copied_bytes / elapsed_all / (1024**2),
+        )
+
+    staged = [p for p in ordered_slots if p is not None]
     return staged, skipped
 
 
-def bind_comfyui_to_drive(config: FrameworkConfig) -> LinkReport:
+def attach_staged_models_to_comfyui(
+    config: FrameworkConfig,
+    report: LinkReport,
+    staged_files: list[Path],
+    skipped: list[str],
+) -> Path:
+    """Expose staged SSD models at highest priority in ComfyUI's extra_model_paths.yaml."""
+    drive_models = config.drive_root / "models"
+    include_drive_in_yaml = config.storage.model_link_mode != "symlink"
+
+    report.staged_files = list(staged_files)
+    report.skipped_stage_reasons = list(skipped)
+    for reason in skipped:
+        logger.warning("模型预热跳过 %s", reason)
+
+    staged_dir: Path | None = None
+    if staged_files:
+        # Expose only this run's successful selections. Never give stale cache files priority.
+        view = Path(tempfile.mkdtemp(prefix="model-view-", dir=config.local_runtime_path))
+        try:
+            for cached in staged_files:
+                link = view / cached.relative_to(config.staged_models_dir.resolve())
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(cached)
+            staged_dir = view
+        except OSError as exc:
+            logger.warning("创建 SSD 模型链接失败，使用云盘模型: %s", exc)
+
+    extra_yaml_path = config.comfyui_dir / "extra_model_paths.yaml"
+    yaml_content = render_extra_model_paths_yaml(
+        drive_models_dir=drive_models,
+        include_drive_models=include_drive_in_yaml,
+        staged_models_dir=staged_dir,
+        extra_roots=config.storage.extra_drive_model_roots,
+    )
+    extra_yaml_path.write_text(yaml_content, encoding="utf-8")
+    report.extra_model_paths_file = extra_yaml_path
+    return extra_yaml_path
+
+
+def bind_comfyui_to_drive(config: FrameworkConfig, *, run_stage_models: bool = True) -> LinkReport:
     """Link ComfyUI runtime directories to persistent Google Drive storage."""
     report = LinkReport()
     drive_root = config.drive_root
@@ -338,38 +637,17 @@ def bind_comfyui_to_drive(config: FrameworkConfig) -> LinkReport:
             report.linked_paths[str(link_path)] = str(target_path)
 
     # Optional SSD staging for selected huge models
-    staged_dir: Path | None = None
-    if config.storage.stage_models:
+    staged_files: list[Path] = []
+    skipped: list[str] = []
+    if run_stage_models and config.storage.stage_models:
         staged_files, skipped = stage_hot_models_to_ssd(
             drive_models_dir=drive_models,
             staged_models_dir=config.staged_models_dir,
             relative_entries=config.storage.stage_models,
             min_free_ssd_gb=config.storage.min_free_ssd_gb,
+            fast_source_urls=collect_bundle_model_urls(drive_root),
         )
-        report.staged_files = staged_files
-        report.skipped_stage_reasons = skipped
-        for reason in skipped:
-            logger.warning("模型预热跳过 %s", reason)
-        if staged_files:
-            # Expose only this run's successful selections. Never give stale cache files priority.
-            view = Path(tempfile.mkdtemp(prefix="model-view-", dir=config.local_runtime_path))
-            try:
-                for cached in staged_files:
-                    link = view / cached.relative_to(config.staged_models_dir.resolve())
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(cached)
-                staged_dir = view
-            except OSError as exc:
-                logger.warning("创建 SSD 模型链接失败，使用云盘模型: %s", exc)
 
-    extra_yaml_path = comfy_dir / "extra_model_paths.yaml"
-    yaml_content = render_extra_model_paths_yaml(
-        drive_models_dir=drive_models,
-        include_drive_models=include_drive_in_yaml,
-        staged_models_dir=staged_dir,
-        extra_roots=config.storage.extra_drive_model_roots,
-    )
-    extra_yaml_path.write_text(yaml_content, encoding="utf-8")
-    report.extra_model_paths_file = extra_yaml_path
+    attach_staged_models_to_comfyui(config, report, staged_files, skipped)
     logger.info("已绑定 Google Drive 目录: %s (模式=%s)", drive_root, config.storage.model_link_mode)
     return report

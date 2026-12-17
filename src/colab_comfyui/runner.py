@@ -3,18 +3,28 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import time
 import uuid
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import FrameworkConfig
-from .drive_layout import LinkReport, bind_comfyui_to_drive, ensure_drive_layout, sync_dir_to_local
+from .drive_layout import (
+    LinkReport,
+    attach_staged_models_to_comfyui,
+    bind_comfyui_to_drive,
+    collect_bundle_model_urls,
+    ensure_drive_layout,
+    stage_hot_models_to_ssd,
+    sync_dir_to_local,
+)
 from .env_manager import (
     GPUInfo,
     SnapshotManager,
@@ -24,6 +34,7 @@ from .env_manager import (
     detect_gpu,
     ensure_comfyui_repo,
     ensure_custom_nodes,
+    ensure_system_tools,
     prepare_environment,
     save_venv_snapshot,
     venv_python_path,
@@ -221,11 +232,38 @@ class ComfyUIRunner:
         )
 
         ensure_drive_layout(self.config.drive_root, write_guides=True)
-        ensure_comfyui_repo(self.config)
-        self.link_report = bind_comfyui_to_drive(self.config)
-        ensure_custom_nodes(self.config)
-        install_comfyui_assistant_extension(self.config)
-        self.venv_py, _ = prepare_environment(self.config)
+
+        stage_pool: ThreadPoolExecutor | None = None
+        stage_future = None
+        if self.config.storage.stage_models:
+            fast_urls = collect_bundle_model_urls(self.config.drive_root)
+            if os.name != "nt" and (not shutil.which("zstd") or (fast_urls and not shutil.which("aria2c"))):
+                ensure_system_tools()
+            stage_pool = ThreadPoolExecutor(max_workers=1)
+            stage_future = stage_pool.submit(
+                stage_hot_models_to_ssd,
+                drive_models_dir=self.config.drive_root / "models",
+                staged_models_dir=self.config.staged_models_dir,
+                relative_entries=self.config.storage.stage_models,
+                min_free_ssd_gb=self.config.storage.min_free_ssd_gb,
+                fast_source_urls=fast_urls,
+            )
+
+        try:
+            ensure_comfyui_repo(self.config)
+            self.link_report = bind_comfyui_to_drive(
+                self.config,
+                run_stage_models=(stage_future is None),
+            )
+            ensure_custom_nodes(self.config)
+            install_comfyui_assistant_extension(self.config)
+            self.venv_py, _ = prepare_environment(self.config)
+            if stage_future is not None:
+                staged_files, skipped = stage_future.result()
+                attach_staged_models_to_comfyui(self.config, self.link_report, staged_files, skipped)
+        finally:
+            if stage_pool is not None:
+                stage_pool.shutdown(wait=True)
 
         logger.info("准备阶段完成，总耗时 %.1fs", time.monotonic() - t0)
         return self.venv_py, self.link_report

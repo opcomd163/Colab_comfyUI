@@ -424,12 +424,16 @@ def save_venv_snapshot(
 
 
 def ensure_system_tools() -> dict[str, str | None]:
-    """Ensure uv and zstd are available on Colab Linux (best-effort)."""
-    tools = {"uv": shutil.which("uv"), "zstd": shutil.which("zstd")}
+    """Ensure uv, zstd, and aria2c are available on Colab Linux (best-effort)."""
+    tools = {
+        "uv": shutil.which("uv"),
+        "zstd": shutil.which("zstd"),
+        "aria2c": shutil.which("aria2c"),
+    }
     if os.name == "nt":
         return tools
 
-    if not tools["zstd"] and shutil.which("apt-get"):
+    if (not tools["zstd"] or not tools["aria2c"]) and shutil.which("apt-get"):
         try:
             subprocess.run(["apt-get", "update", "-qq"], check=False, stdout=subprocess.DEVNULL)
             subprocess.run(
@@ -438,6 +442,7 @@ def ensure_system_tools() -> dict[str, str | None]:
                 stdout=subprocess.DEVNULL,
             )
             tools["zstd"] = shutil.which("zstd")
+            tools["aria2c"] = shutil.which("aria2c")
         except OSError:
             pass
 

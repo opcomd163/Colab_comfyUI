@@ -35,7 +35,7 @@
   },
   "tunnel": {
     "provider": "cloudflared",
-    "cloudflared_protocol": "auto",
+    "cloudflared_protocol": "http2",
     "cloudflared_token": "",
     "cloudflared_domain": "",
     "ngrok_authtoken": "",

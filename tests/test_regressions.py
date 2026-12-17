@@ -66,7 +66,7 @@ class TestStorageAndStartup(unittest.TestCase):
         drive = self.cfg.drive_root / "models"
         drive.mkdir(parents=True)
         (drive / "weights.bin").write_bytes(b"ok")
-        with patch("shutil.copy2", side_effect=OSError("disk full")):
+        with patch("colab_comfyui.drive_layout._copy_file_fast", side_effect=OSError("disk full")):
             ready, skipped = stage_hot_models_to_ssd(drive, self.cfg.staged_models_dir, ["weights.bin"], 0)
         self.assertFalse(ready)
         self.assertEqual(len(skipped), 1)

@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Literal
@@ -17,12 +18,32 @@ logger = logging.getLogger(__name__)
 TunnelProvider = Literal["cloudflared", "ngrok", "none"]
 
 TRY_CLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+CLOUDFLARED_REGISTERED_RE = re.compile(r"Registered tunnel connection", re.IGNORECASE)
 NGROK_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.ngrok(?:-free)?\.(?:app|io|dev)")
 
 
 def extract_cloudflared_url(text: str) -> str | None:
     match = TRY_CLOUDFLARE_RE.search(text)
     return match.group(0) if match else None
+
+
+def is_cloudflared_registered(text: str) -> bool:
+    return bool(CLOUDFLARED_REGISTERED_RE.search(text))
+
+
+def _probe_tunnel_ready(url: str, timeout_sec: float = 3.0) -> bool:
+    """Return True once the public tunnel edge answers with any non-5xx HTTP status."""
+    target = f"{url.rstrip('/')}/"
+    req = urllib.request.Request(target, headers={"User-Agent": "colab-comfyui-probe/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.5, timeout_sec)) as resp:
+            return int(resp.status) < 500
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        exc.close()
+        return code < 500
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
 
 
 def extract_ngrok_url(text: str) -> str | None:
@@ -89,24 +110,28 @@ class TunnelManager:
         *,
         bin_dir: Path | None = None,
         drive_cache_dir: Path | None = None,
-        cloudflared_protocol: str = "auto",
+        cloudflared_protocol: str = "http2",
         cloudflared_token: str = "",
         cloudflared_domain: str = "",
         ngrok_authtoken: str = "",
         ngrok_domain: str = "",
         venv_python: Path | None = None,
+        verify_reachable: bool = True,
+        poll_interval_sec: float = 0.5,
     ) -> None:
         self.provider = provider
         self.local_port = local_port
         self.log_path = log_path
         self.bin_dir = bin_dir or (log_path.parent / "bin")
         self.drive_cache_dir = drive_cache_dir
-        self.cloudflared_protocol = cloudflared_protocol or "auto"
+        self.cloudflared_protocol = cloudflared_protocol or "http2"
         self.cloudflared_token = cloudflared_token.strip()
         self.cloudflared_domain = cloudflared_domain.strip()
         self.ngrok_authtoken = ngrok_authtoken.strip()
         self.ngrok_domain = ngrok_domain.strip()
         self.venv_python = venv_python
+        self.verify_reachable = verify_reachable
+        self.poll_interval_sec = max(0.05, float(poll_interval_sec))
 
         self.public_url: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -130,6 +155,20 @@ class TunnelManager:
             return self._start_ngrok(wait_timeout_sec)
         raise ValueError(f"不支持的隧道类型: {self.provider}")
 
+    def _wait_for_cloudflared_reachable(self, url: str, timeout_sec: float) -> bool:
+        """Briefly verify that Cloudflare edge DNS/routing resolves before printing the URL."""
+        deadline = time.monotonic() + max(1.0, timeout_sec)
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                text = self.log_path.read_text(encoding="utf-8", errors="replace") if self.log_path.exists() else ""
+                raise RuntimeError(f"cloudflared 在探测连通性期间异常退出:\n{text[-1500:]}")
+            remaining = deadline - time.monotonic()
+            if _probe_tunnel_ready(url, timeout_sec=min(3.0, remaining)):
+                return True
+            time.sleep(min(1.0, max(self.poll_interval_sec, 0.2)))
+        logger.warning("cloudflared 隧道已注册，但边缘探测在 %.1fs 内尚未返回响应；仍继续输出链接: %s", timeout_sec, url)
+        return False
+
     def _launch_cloudflared_once(self, binary: Path, protocol: str, wait_timeout_sec: int) -> str:
         self.stop()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -141,7 +180,17 @@ class TunnelManager:
                 cmd.extend(["--protocol", protocol])
             cmd.extend(["run", "--token", self.cloudflared_token])
             self._proc = subprocess.Popen(cmd, stdout=self._log_fh, stderr=subprocess.STDOUT)
-            time.sleep(3.0)
+            deadline = time.monotonic() + min(wait_timeout_sec, 15)
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    text = self.log_path.read_text(encoding="utf-8", errors="replace")
+                    raise RuntimeError(f"Cloudflare Named Tunnel 启动失败:\n{text}")
+                if self.log_path.exists():
+                    text = self.log_path.read_text(encoding="utf-8", errors="replace")
+                    if is_cloudflared_registered(text):
+                        logger.info("Cloudflare Named Tunnel 已注册连接 (%s)", protocol)
+                        break
+                time.sleep(self.poll_interval_sec)
             if self._proc.poll() is not None:
                 text = self.log_path.read_text(encoding="utf-8", errors="replace")
                 raise RuntimeError(f"Cloudflare Named Tunnel 启动失败:\n{text}")
@@ -160,19 +209,30 @@ class TunnelManager:
         self._proc = subprocess.Popen(cmd, stdout=self._log_fh, stderr=subprocess.STDOUT)
 
         deadline = time.monotonic() + wait_timeout_sec
+        seen_url: str | None = None
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 text = self.log_path.read_text(encoding="utf-8", errors="replace")
                 raise RuntimeError(f"cloudflared 异常退出:\n{text[-1500:]}")
             if self.log_path.exists():
                 text = self.log_path.read_text(encoding="utf-8", errors="replace")
-                url = extract_cloudflared_url(text)
-                if url:
-                    self.public_url = url
-                    return url
-            time.sleep(0.5)
+                if not seen_url:
+                    url = extract_cloudflared_url(text)
+                    if url:
+                        seen_url = url
+                        logger.info("已获取 cloudflared 临时地址，等待隧道连接注册: %s", seen_url)
+                if seen_url and is_cloudflared_registered(text):
+                    logger.info("cloudflared 隧道连接已注册 (%s): %s", protocol, seen_url)
+                    if self.verify_reachable:
+                        probe_budget = min(15.0, max(5.0, deadline - time.monotonic()))
+                        self._wait_for_cloudflared_reachable(seen_url, probe_budget)
+                    self.public_url = seen_url
+                    return seen_url
+            time.sleep(self.poll_interval_sec)
 
         tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-1500:] if self.log_path.exists() else ""
+        if seen_url:
+            raise RuntimeError(f"cloudflared 在 {wait_timeout_sec}s 内未完成隧道连接注册 ({seen_url}):\n{tail}")
         raise RuntimeError(f"cloudflared 在 {wait_timeout_sec}s 内未返回公网地址:\n{tail}")
 
     def _start_cloudflared(self, wait_timeout_sec: int) -> str:

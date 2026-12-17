@@ -7,20 +7,27 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from colab_comfyui.auth_proxy import filter_forward_headers, verify_basic_auth_header
 from colab_comfyui.config import load_config
 from colab_comfyui.env_manager import GPUInfo
 from colab_comfyui.local_bridge import parse_gdrive_mutate_id, probe_remote_comfyui
 from colab_comfyui.runner import build_comfyui_command, write_session_state
-from colab_comfyui.tunnel import extract_cloudflared_url, extract_ngrok_url
+from colab_comfyui.tunnel import (
+    TunnelManager,
+    _probe_tunnel_ready,
+    extract_cloudflared_url,
+    extract_ngrok_url,
+    is_cloudflared_registered,
+)
 
 
 class _MockComfyHandler(http.server.BaseHTTPRequestHandler):
     mode = "ok"
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path != "/system_stats":
+        if self.path not in ("/system_stats", "/"):
             self.send_response(404)
             self.end_headers()
             return
@@ -66,6 +73,72 @@ class TestTunnelAuthAndSession(unittest.TestCase):
 
         ng_log = "t=2026 lvl=info msg='started tunnel' url=https://a1b2-34.ngrok-free.app"
         self.assertEqual(extract_ngrok_url(ng_log), "https://a1b2-34.ngrok-free.app")
+
+    def test_cloudflared_registered_and_default_protocol(self) -> None:
+        self.assertFalse(is_cloudflared_registered("INF Requesting new quick Tunnel on trycloudflare.com..."))
+        self.assertTrue(
+            is_cloudflared_registered(
+                "2026-12-15T11:44:19Z INF Registered tunnel connection connIndex=0 protocol=http2"
+            )
+        )
+        cfg = load_config()
+        self.assertEqual(cfg.tunnel.cloudflared_protocol, "http2")
+
+    def test_cloudflared_waits_for_registration_and_falls_back_from_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "tunnel.log"
+            fake_bin = Path(tmp) / "cloudflared"
+            fake_bin.write_bytes(b"bin")
+            seen_protocols: list[str] = []
+
+            class _FakeProc:
+                def __init__(self, fh: object, mode: str) -> None:
+                    self._fh = fh
+                    self._mode = mode
+                    self._polls = 0
+                    self._terminated = False
+
+                def poll(self) -> int | None:
+                    if self._terminated:
+                        return 0
+                    self._polls += 1
+                    if self._polls == 1:
+                        self._fh.write(b"INF https://pending-demo.trycloudflare.com\n")  # type: ignore[attr-defined]
+                        self._fh.flush()  # type: ignore[attr-defined]
+                    elif self._mode == "register" and self._polls == 3:
+                        self._fh.write(  # type: ignore[attr-defined]
+                            b"INF Registered tunnel connection connIndex=0 protocol=http2\n"
+                        )
+                        self._fh.flush()  # type: ignore[attr-defined]
+                    return None
+
+                def terminate(self) -> None:
+                    self._terminated = True
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            def _fake_popen(cmd: list[str], stdout: object, stderr: object) -> _FakeProc:
+                proto = cmd[cmd.index("--protocol") + 1] if "--protocol" in cmd else "auto"
+                seen_protocols.append(proto)
+                return _FakeProc(stdout, "hang" if proto == "auto" else "register")
+
+            mgr = TunnelManager(
+                provider="cloudflared",
+                local_port=8188,
+                log_path=log_path,
+                cloudflared_protocol="auto",
+                verify_reachable=False,
+                poll_interval_sec=0.05,
+            )
+            with (
+                mock.patch("colab_comfyui.tunnel.ensure_cloudflared_binary", return_value=fake_bin),
+                mock.patch("colab_comfyui.tunnel.subprocess.Popen", side_effect=_fake_popen),
+            ):
+                url = mgr.start(wait_timeout_sec=1)
+                self.assertEqual(url, "https://pending-demo.trycloudflare.com")
+                self.assertEqual(seen_protocols, ["auto", "http2"])
+            mgr.stop()
 
     def test_filter_forward_headers_strips_content_length_when_streaming(self) -> None:
         headers = {
@@ -134,16 +207,19 @@ class TestTunnelAuthAndSession(unittest.TestCase):
             self.assertTrue(res_ok.online)
             self.assertFalse(res_ok.auth_required)
             self.assertIn("NVIDIA L4", res_ok.gpu_summary)
+            self.assertTrue(_probe_tunnel_ready(f"http://127.0.0.1:{port}"))
 
             _MockComfyHandler.mode = "auth"
             res_auth = probe_remote_comfyui(f"http://127.0.0.1:{port}")
             self.assertTrue(res_auth.online)
             self.assertTrue(res_auth.auth_required)
+            self.assertTrue(_probe_tunnel_ready(f"http://127.0.0.1:{port}"))
 
             _MockComfyHandler.mode = "down"
             res_down = probe_remote_comfyui(f"http://127.0.0.1:{port}")
             self.assertFalse(res_down.online)
             self.assertEqual(res_down.status_code, 503)
+            self.assertFalse(_probe_tunnel_ready(f"http://127.0.0.1:{port}"))
         finally:
             server.shutdown()
             server.server_close()

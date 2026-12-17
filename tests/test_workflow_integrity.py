@@ -1,4 +1,5 @@
 """Regression checks for the workflow GUI and its persistent state."""
+import errno
 import io
 import json
 import os
@@ -81,6 +82,93 @@ class WorkflowIntegrity(unittest.TestCase):
                 jobs._download_with_aria2("https://example.org/m", self.root, "m.bin", headers={},
                                           cancel_event=event, progress_cb=lambda *_: None, secrets=())
             self.assertLess(time.monotonic() - start, 4)
+
+    def test_aria2_uses_fast_non_prealloc_flags(self):
+        captured: list[list[str]] = []
+
+        class _DoneProc:
+            def __init__(self, out_path: Path) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("[#1 10MiB/10MiB(100%) CN:16 DL:120MiB]\n")
+                out_path.write_bytes(b"weights")
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            captured.append(list(cmd))
+            return _DoneProc(self.root / "fast.bin")
+
+        with patch.object(jobs.shutil, "which", return_value="aria2c"), patch.object(jobs.subprocess, "Popen", fake_popen):
+            path = jobs._download_with_aria2(
+                "https://example.org/fast.bin",
+                self.root,
+                "fast.bin",
+                headers={},
+                cancel_event=threading.Event(),
+                progress_cb=lambda *_: None,
+                secrets=(),
+            )
+        self.assertEqual(path.read_bytes(), b"weights")
+        cmd = captured[0]
+        self.assertIn("--file-allocation=none", cmd)
+        self.assertIn("--disk-cache=64M", cmd)
+        self.assertEqual(cmd[cmd.index("-x") + 1], "16")
+        self.assertEqual(cmd[cmd.index("-s") + 1], "16")
+        self.assertEqual(cmd[cmd.index("-k") + 1], "8M")
+
+    def test_publish_model_cross_device_and_staging_selection(self):
+        src = self.root / "staged.safetensors"
+        dest = self.drive / "models" / "loras" / "staged.safetensors"
+        payload = b"ABCD" * 4096
+        src.write_bytes(payload)
+        orig_replace = Path.replace
+        progress: list[str] = []
+
+        def exdev_first(path_self: Path, target: Path):
+            if path_self == src:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return orig_replace(path_self, target)
+
+        with patch.object(Path, "replace", exdev_first):
+            size = jobs._validate_and_publish_model(
+                src,
+                dest,
+                cancel_event=threading.Event(),
+                progress_cb=lambda _pct, detail: progress.append(detail),
+            )
+        self.assertEqual(size, len(payload))
+        self.assertEqual(dest.read_bytes(), payload)
+        self.assertFalse(src.exists())
+        self.assertTrue(any("写入云盘" in line for line in progress))
+        self.assertEqual(list(dest.parent.glob("*.part-*")), [])
+
+        self.cfg.local_runtime_path.mkdir(parents=True, exist_ok=True)
+        self.drive.mkdir(parents=True, exist_ok=True)
+        orig_stat = os.stat
+
+        def fake_stat(p, *args, **kwargs):
+            st = orig_stat(p, *args, **kwargs)
+            dev = 1 if Path(p) == self.cfg.local_runtime_path else 2
+            return types.SimpleNamespace(st_dev=dev, st_mode=st.st_mode, st_size=st.st_size)
+
+        with (
+            patch.object(jobs.os, "stat", side_effect=fake_stat),
+            patch.object(jobs.shutil, "disk_usage", return_value=types.SimpleNamespace(free=100 * 1024**3)),
+        ):
+            chosen, is_local = self.service._choose_download_tmp_dir("abc123", size_bytes=8 * 1024**3)
+            self.assertTrue(is_local)
+            self.assertEqual(chosen, self.cfg.local_runtime_path / ".downloads" / "abc123")
+
+            drive_partial = self.drive / ".downloads" / "abc123"
+            drive_partial.mkdir(parents=True, exist_ok=True)
+            (drive_partial / "partial.bin").write_bytes(b"123")
+            chosen2, is_local2 = self.service._choose_download_tmp_dir("abc123", size_bytes=8 * 1024**3)
+            self.assertFalse(is_local2)
+            self.assertEqual(chosen2, drive_partial)
 
     def test_nested_bundles_do_not_collide(self):
         slugs = set()

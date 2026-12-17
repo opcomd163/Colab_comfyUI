@@ -129,7 +129,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "tunnel": {
         "provider": "cloudflared",
-        "cloudflared_protocol": "auto",
+        "cloudflared_protocol": "http2",
         "cloudflared_token": "",
         "cloudflared_domain": "",
         "ngrok_authtoken": "",
@@ -195,7 +195,7 @@ class EnvironmentSettings:
 @dataclass
 class TunnelSettings:
     provider: str = "cloudflared"
-    cloudflared_protocol: str = "auto"
+    cloudflared_protocol: str = "http2"
     cloudflared_token: str = ""
     cloudflared_domain: str = ""
     ngrok_authtoken: str = ""

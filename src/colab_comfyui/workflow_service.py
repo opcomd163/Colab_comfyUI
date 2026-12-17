@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -136,7 +137,13 @@ def _resolve_authorized_url(
     return current, {"Authorization": f"Bearer {hf_token}"}
 
 
-def _validate_and_publish_model(tmp_file: Path, dest: Path) -> int:
+def _validate_and_publish_model(
+    tmp_file: Path,
+    dest: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[int | None, str], None] | None = None,
+) -> int:
     if not tmp_file.is_file():
         raise IOError("下载后未找到临时文件")
     size = tmp_file.stat().st_size
@@ -149,7 +156,47 @@ def _validate_and_publish_model(tmp_file: Path, dest: Path) -> int:
     if dest.exists():
         raise FileExistsError(f"目标模型已存在，跳过覆盖: {dest.name}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file.replace(dest)
+    try:
+        tmp_file.replace(dest)
+        return size
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+
+    # Cross-filesystem move (e.g. Colab local SSD -> Google Drive FUSE):
+    # stream sequentially in large chunks into a sibling staging file, then atomically replace.
+    staged = dest.parent / f".{dest.name}.part-{uuid.uuid4().hex[:8]}"
+    copied = 0
+    t0 = time.monotonic()
+    last_report = 0.0
+    try:
+        with tmp_file.open("rb") as src_fh, staged.open("wb") as dst_fh:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _JobCancelled("用户已取消写入云盘")
+                buf = src_fh.read(8 * 1024 * 1024)
+                if not buf:
+                    break
+                dst_fh.write(buf)
+                copied += len(buf)
+                now = time.monotonic()
+                if progress_cb is not None and (now - last_report >= 0.5 or copied == size):
+                    elapsed = max(0.05, now - t0)
+                    speed_mb = copied / elapsed / (1024**2)
+                    progress_cb(
+                        99,
+                        f"写入云盘 {copied / (1024**2):.0f} / {size / (1024**2):.0f} MB · {speed_mb:.1f} MB/s",
+                    )
+                    last_report = now
+        if staged.stat().st_size != size:
+            raise IOError(f"写入云盘大小不一致：预期 {size} 字节，实际 {staged.stat().st_size} 字节")
+        if dest.exists():
+            raise FileExistsError(f"目标模型已存在，跳过覆盖: {dest.name}")
+        staged.replace(dest)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    tmp_file.unlink(missing_ok=True)
     return size
 
 
@@ -174,12 +221,14 @@ def _download_with_aria2(
     cmd = [
         aria2,
         "-x",
-        "8",
+        "16",
         "-s",
-        "8",
+        "16",
         "-k",
-        "1M",
+        "8M",
         "-c",
+        "--file-allocation=none",
+        "--disk-cache=64M",
         "--auto-file-renaming=false",
         "--summary-interval=2",
         "--console-log-level=warn",
@@ -447,6 +496,37 @@ class WorkflowService:
         self._job_cancels: dict[str, threading.Event] = {}
         self._active_job_id: str | None = None
         self._closed = False
+
+    def _choose_download_tmp_dir(self, dl_key: str, size_bytes: Any = None) -> tuple[Path, bool]:
+        """Prefer local SSD staging when it lives on a different filesystem from Drive with ample free space."""
+        drive_tmp = self.config.drive_root / ".downloads" / dl_key
+        try:
+            if drive_tmp.is_dir() and any(drive_tmp.iterdir()):
+                return drive_tmp, False
+        except OSError:
+            pass
+
+        local_root = self.config.local_runtime_path
+        probe_local = local_root if local_root.exists() else local_root.parent
+        probe_drive = self.config.drive_root if self.config.drive_root.exists() else self.config.drive_root.parent
+        try:
+            if not probe_local.exists() or not probe_drive.exists():
+                return drive_tmp, False
+            if os.stat(probe_local).st_dev == os.stat(probe_drive).st_dev:
+                return drive_tmp, False
+            reserve_gb = max(0.0, float(self.config.storage.min_free_ssd_gb))
+            needed_bytes = int(reserve_gb * (1024**3))
+            if isinstance(size_bytes, (int, float)) and size_bytes > 0:
+                needed_bytes += int(size_bytes) + 256 * 1024 * 1024
+            else:
+                needed_bytes += 16 * (1024**3)
+            if shutil.disk_usage(probe_local).free < needed_bytes:
+                return drive_tmp, False
+            local_tmp = local_root / ".downloads" / dl_key
+            local_tmp.mkdir(parents=True, exist_ok=True)
+            return local_tmp, True
+        except OSError:
+            return drive_tmp, False
 
     def close_if_idle(self) -> None:
         """Retire a notebook service without orphaning a running download."""
@@ -1106,8 +1186,9 @@ class WorkflowService:
                         continue
 
                     dl_key = hashlib.sha256(f"{raw_url}|{directory}/{rel_name}".encode("utf-8")).hexdigest()[:24]
-                    tmp_dir = self.config.drive_root / ".downloads" / dl_key
-                    self._log(job_id, f"[模型] 开始下载 {name} -> models/{directory}/{rel_name}")
+                    tmp_dir, using_local_ssd = self._choose_download_tmp_dir(dl_key, model.get("size_bytes"))
+                    stage_note = "（经本地 SSD 缓冲）" if using_local_ssd else ""
+                    self._log(job_id, f"[模型] 开始下载 {name} -> models/{directory}/{rel_name}{stage_note}")
 
                     resolved_url, auth_headers = _resolve_authorized_url(
                         raw_url,
@@ -1164,7 +1245,12 @@ class WorkflowService:
 
                     if cancel_ev.is_set():
                         raise _JobCancelled("用户已取消下载")
-                    size = _validate_and_publish_model(tmp_file, dest)
+                    size = _validate_and_publish_model(
+                        tmp_file,
+                        dest,
+                        cancel_event=cancel_ev,
+                        progress_cb=_on_progress,
+                    )
                     try:
                         tmp_dir.rmdir()
                     except OSError:
